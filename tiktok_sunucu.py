@@ -1,186 +1,295 @@
 import asyncio
 import json
+import logging
 import os
 import queue
 import threading
 import time
-from flask import Flask, Response, request, send_file
+from flask import Flask, Response, jsonify, request, send_from_directory
+from TikTokLive import TikTokLiveClient
+from TikTokLive.events import (
+    CommentEvent,
+    ConnectEvent,
+    DisconnectEvent,
+    FollowEvent,
+    GiftEvent,
+    JoinEvent,
+    LikeEvent,
+    ShareEvent,
+)
 
-try:
-    from TikTokLive import TikTokLiveClient
-    from TikTokLive.events import ConnectEvent, CommentEvent, LikeEvent, GiftEvent, DisconnectEvent
-except ImportError:
-    raise RuntimeError("TikTokLive kütüphanesi kurulu değil. Kurmak için: pip install -r requirements.txt")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger("tiktok_sunucu")
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder=".")
 
-# Aktif oda yöneticileri (aynı yayıncıya birden fazla sekme bağlanırsa tek TikTokLive bağlantısını paylaşır)
 rooms = {}
 rooms_lock = threading.Lock()
 
 
+def normalize_username(raw: str) -> str:
+    if not raw:
+        return ""
+    return raw.strip().lstrip("@").lower()
+
+
 class LiveRoomWorker:
-    def __init__(self, username: str):
-        self.username = username.lstrip("@").strip()
-        self.subscribers = set()
-        self.sub_lock = threading.Lock()
+    def __init__(self, unique_id: str):
+        self.unique_id = unique_id
+        self.listeners = set()
+        self.listeners_lock = threading.Lock()
         self.running = True
+        self.connected = False
+        self.last_active = time.time()
+        self.status_msg = "Bağlanıyor..."
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.thread.start()
 
-    def add_subscriber(self) -> queue.Queue:
+    def add_listener(self) -> queue.Queue:
         q = queue.Queue(maxsize=200)
-        with self.sub_lock:
-            self.subscribers.add(q)
+        with self.listeners_lock:
+            self.listeners.add(q)
+            self.last_active = time.time()
+        # Mevcut durumu yeni bağlanan ekrana hemen bildir
+        q.put({
+            "type": "status",
+            "connected": self.connected,
+            "username": self.unique_id,
+            "message": self.status_msg,
+        })
         return q
 
-    def remove_subscriber(self, q: queue.Queue):
-        with self.sub_lock:
-            self.subscribers.discard(q)
-            empty = len(self.subscribers) == 0
-        if empty:
-            self.running = False
-            with rooms_lock:
-                if rooms.get(self.username.lower()) is self:
-                    rooms.pop(self.username.lower(), None)
+    def remove_listener(self, q: queue.Queue):
+        with self.listeners_lock:
+            self.listeners.discard(q)
+            if not self.listeners:
+                self.last_active = time.time()
+
+    def listener_count(self) -> int:
+        with self.listeners_lock:
+            return len(self.listeners)
 
     def broadcast(self, payload: dict):
-        msg = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-        with self.sub_lock:
-            dead = []
-            for q in self.subscribers:
+        with self.listeners_lock:
+            dead_queues = []
+            for q in self.listeners:
                 try:
-                    q.put_nowait(msg)
+                    q.put_nowait(payload)
                 except queue.Full:
-                    dead.append(q)
-            for q in dead:
-                self.subscribers.discard(q)
+                    dead_queues.append(q)
+            for dq in dead_queues:
+                self.listeners.discard(dq)
 
     def _run_loop(self):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
-        while self.running:
-            client = TikTokLiveClient(unique_id=self.username)
+        client = TikTokLiveClient(unique_id=f"@{self.unique_id}")
 
-            @client.on(ConnectEvent)
-            async def on_connect(event: ConnectEvent):
-                self.broadcast({"event": "connected", "username": self.username})
+        @client.on(ConnectEvent)
+        async def on_connect(event: ConnectEvent):
+            self.connected = True
+            self.status_msg = f"@{self.unique_id} yayınına bağlandı"
+            logger.info(f"[SESSION AKTİF] @{self.unique_id} (Room ID: {event.room_id})")
+            self.broadcast({
+                "type": "status",
+                "connected": True,
+                "username": self.unique_id,
+                "message": self.status_msg,
+            })
 
-            @client.on(CommentEvent)
-            async def on_comment(event: CommentEvent):
-                user = event.user
-                avatar = ""
-                try:
-                    if user and user.avatar_thumb and user.avatar_thumb.urls:
-                        avatar = user.avatar_thumb.urls[0]
-                except Exception:
-                    pass
+        @client.on(DisconnectEvent)
+        async def on_disconnect(event: DisconnectEvent):
+            self.connected = False
+            self.status_msg = "Yayın bağlantısı kesildi"
+            logger.warning(f"[SESSION KOPTU] @{self.unique_id}")
+            self.broadcast({
+                "type": "status",
+                "connected": False,
+                "username": self.unique_id,
+                "message": self.status_msg,
+            })
 
-                self.broadcast({
-                    "event": "chat",
-                    "data": {
-                        "uniqueId": getattr(user, "unique_id", "") or getattr(user, "nickname", "Izleyici"),
-                        "nickname": getattr(user, "nickname", ""),
-                        "comment": getattr(event, "comment", ""),
-                        "profilePictureUrl": avatar
-                    }
-                })
+        @client.on(CommentEvent)
+        async def on_comment(event: CommentEvent):
+            user = event.user
+            self.broadcast({
+                "type": "comment",
+                "uniqueId": getattr(user, "unique_id", ""),
+                "nickname": getattr(user, "nickname", "İzleyici"),
+                "profilePictureUrl": getattr(user.avatar_thumb, "url_list", [""])[0] if getattr(user, "avatar_thumb", None) else "",
+                "comment": event.comment,
+            })
 
-            @client.on(LikeEvent)
-            async def on_like(event: LikeEvent):
-                user = event.user
-                self.broadcast({
-                    "event": "like",
-                    "data": {
-                        "uniqueId": getattr(user, "unique_id", "") or getattr(user, "nickname", "Izleyici"),
-                        "likeCount": getattr(event, "count", 1)
-                    }
-                })
+        @client.on(GiftEvent)
+        async def on_gift(event: GiftEvent):
+            # Kombo (streak) hediyelerde sadece bitişte tek sefer say
+            if event.gift.streakable and event.streaking:
+                return
+            user = event.user
+            repeat_count = getattr(event, "repeat_count", 1) or 1
+            diamond_count = getattr(event.gift, "diamond_count", 1) or 1
+            self.broadcast({
+                "type": "gift",
+                "uniqueId": getattr(user, "unique_id", ""),
+                "nickname": getattr(user, "nickname", "İzleyici"),
+                "profilePictureUrl": getattr(user.avatar_thumb, "url_list", [""])[0] if getattr(user, "avatar_thumb", None) else "",
+                "giftName": getattr(event.gift, "name", "Hediye"),
+                "giftId": getattr(event.gift, "id", 0),
+                "repeatCount": repeat_count,
+                "diamondCount": diamond_count,
+                "totalDiamonds": diamond_count * repeat_count,
+            })
 
-            @client.on(GiftEvent)
-            async def on_gift(event: GiftEvent):
-                user = event.user
-                gift = event.gift
-                streakable = getattr(gift, "streakable", False)
-                streaking = getattr(event, "streaking", False)
-                if streakable and streaking:
-                    return
+        @client.on(LikeEvent)
+        async def on_like(event: LikeEvent):
+            user = event.user
+            self.broadcast({
+                "type": "like",
+                "uniqueId": getattr(user, "unique_id", ""),
+                "nickname": getattr(user, "nickname", "İzleyici"),
+                "likeCount": getattr(event, "count", 1),
+                "totalLikes": getattr(event, "total", 0),
+            })
 
-                self.broadcast({
-                    "event": "gift",
-                    "data": {
-                        "uniqueId": getattr(user, "unique_id", "") or getattr(user, "nickname", "Izleyici"),
-                        "giftId": getattr(gift, "id", 0),
-                        "giftName": getattr(gift, "name", ""),
-                        "repeatCount": getattr(event, "repeat_count", 1),
-                        "giftType": 1 if streakable else 0,
-                        "repeatEnd": not streaking
-                    }
-                })
+        @client.on(JoinEvent)
+        async def on_join(event: JoinEvent):
+            user = event.user
+            self.broadcast({
+                "type": "join",
+                "uniqueId": getattr(user, "unique_id", ""),
+                "nickname": getattr(user, "nickname", "İzleyici"),
+            })
 
-            @client.on(DisconnectEvent)
-            async def on_disconnect(event: DisconnectEvent):
-                self.broadcast({"event": "error", "message": "Canlı yayın bağlantısı sonlandı."})
+        @client.on(FollowEvent)
+        async def on_follow(event: FollowEvent):
+            user = event.user
+            self.broadcast({
+                "type": "follow",
+                "uniqueId": getattr(user, "unique_id", ""),
+                "nickname": getattr(user, "nickname", "İzleyici"),
+            })
+
+        @client.on(ShareEvent)
+        async def on_share(event: ShareEvent):
+            user = event.user
+            self.broadcast({
+                "type": "share",
+                "uniqueId": getattr(user, "unique_id", ""),
+                "nickname": getattr(user, "nickname", "İzleyici"),
+            })
+
+        async def runner():
+            while self.running:
+                # 30 saniye boyunca hiç dinleyici kalmazsa oturumu kapat
+                if self.listener_count() == 0 and (time.time() - self.last_active > 30):
+                    logger.info(f"[SESSION KAPATILDI - BOŞTA] @{self.unique_id}")
+                    self.running = False
+                    break
+
+                if not self.connected:
+                    try:
+                        await client.start()
+                    except Exception as e:
+                        self.connected = False
+                        self.status_msg = f"Bağlantı bekleniyor: {str(e)}"
+                        logger.error(f"@{self.unique_id} bağlantı hatası: {e}")
+                        self.broadcast({
+                            "type": "status",
+                            "connected": False,
+                            "username": self.unique_id,
+                            "message": self.status_msg,
+                        })
+                await asyncio.sleep(3)
 
             try:
-                loop.run_until_complete(client.start())
-            except Exception as e:
-                self.broadcast({
-                    "event": "error",
-                    "message": f"@{self.username} yayınına bağlanılamadı (Yayın açık olmayabilir): {str(e)[:120]}"
-                })
-                if self.running:
-                    time.sleep(6)
+                await client.disconnect()
+            except Exception:
+                pass
+
+            with rooms_lock:
+                if rooms.get(self.unique_id) is self:
+                    del rooms[self.unique_id]
+
+        loop.run_until_complete(runner())
+        loop.close()
+
+
+def get_or_create_room(unique_id: str) -> LiveRoomWorker:
+    with rooms_lock:
+        worker = rooms.get(unique_id)
+        if worker is None or not worker.running:
+            logger.info(f"[YENİ SESSION OLUŞTURULDU] @{unique_id}")
+            worker = LiveRoomWorker(unique_id)
+            rooms[unique_id] = worker
+        else:
+            logger.info(f"[MEVCUT SESSION KULLANILIYOR] @{unique_id}")
+        return worker
 
 
 @app.after_request
 def add_cors_headers(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
     return response
 
 
 @app.route("/")
 def index():
-    html_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yarisma_mobil.html")
-    return send_file(html_path, mimetype="text/html")
+    return send_from_directory(".", "yarisma_mobil.html")
 
 
-@app.route("/api/events")
-def sse_events():
-    username = (request.args.get("username") or "").lstrip("@").strip()
-    if not username:
-        return Response('data: {"event":"error","message":"Kullanıcı adı boş olamaz."}\n\n', mimetype="text/event-stream")
+@app.route("/events")
+@app.route("/stream")
+def sse_stream():
+    raw_user = request.args.get("username") or request.args.get("unique_id") or ""
+    unique_id = normalize_username(raw_user)
+    if not unique_id:
+        return jsonify({"error": "Kullanıcı adı gerekli"}), 400
 
-    key = username.lower()
-    with rooms_lock:
-        worker = rooms.get(key)
-        if not worker or not worker.running:
-            worker = LiveRoomWorker(username)
-            rooms[key] = worker
+    worker = get_or_create_room(unique_id)
+    q = worker.add_listener()
 
-    q = worker.add_subscriber()
-
-    def stream():
+    def event_generator():
         try:
-            yield 'data: {"event":"connecting"}\n\n'
             while True:
                 try:
-                    msg = q.get(timeout=15)
-                    yield msg
+                    data = q.get(timeout=15)
+                    yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
                 except queue.Empty:
-                    yield ": keepalive\n\n"
+                    # Bağlantıyı canlı tutmak için heartbeat gönder
+                    yield ": ping\n\n"
+        except GeneratorExit:
+            pass
         finally:
-            worker.remove_subscriber(q)
+            worker.remove_listener(q)
 
-    res = Response(stream(), mimetype="text/event-stream")
-    res.headers["Cache-Control"] = "no-cache"
-    res.headers["X-Accel-Buffering"] = "no"
-    return res
+    return Response(
+        event_generator(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.route("/status")
+def status():
+    with rooms_lock:
+        active = {
+            uid: {
+                "connected": w.connected,
+                "listeners": w.listener_count(),
+                "status": w.status_msg,
+            }
+            for uid, w in rooms.items()
+        }
+    return jsonify({"active_sessions": active})
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8080))
+    port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port, threaded=True)
